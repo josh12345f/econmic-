@@ -1,0 +1,296 @@
+# Continue building the project files that were interrupted, then zip the folder.
+import os, textwrap, zipfile, pathlib, json
+
+root = "/mnt/data/econopulse"
+
+def write(path, content):
+    path = os.path.join(root, path)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(textwrap.dedent(content).lstrip())
+
+# app/calendar/page.tsx
+write("app/calendar/page.tsx", """
+'use client';
+import { useEffect, useState } from 'react';
+import CalendarTable from '../../components/CalendarTable';
+
+export default function CalendarPage() {
+  const [rows, setRows] = useState<any[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    const run = async () => {
+      setLoading(true);
+      setError(null);
+      try {
+        const now = new Date();
+        const to = now.toISOString().slice(0,10);
+        const from = new Date(now.getTime() - 1000*60*60*24*30).toISOString().slice(0,10);
+        const res = await fetch(`/api/calendar?from=${from}&to=${to}`);
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        setRows(data.events || []);
+      } catch (e: any) {
+        setError(e.message);
+      } finally {
+        setLoading(false);
+      }
+    };
+    run();
+  }, []);
+
+  return (
+    <div className="space-y-6">
+      <h1 className="heading">Economic Calendar</h1>
+      <CalendarTable rows={rows} loading={loading} error={error} />
+    </div>
+  );
+}
+""")
+
+# app/news/page.tsx
+write("app/news/page.tsx", """
+'use client';
+import { useEffect, useState } from 'react';
+import NewsList from '../../components/NewsList';
+import SearchBar from '../../components/SearchBar';
+import { useSearchParams, useRouter } from 'next/navigation';
+
+export default function NewsPage() {
+  const [items, setItems] = useState<any[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const searchParams = useSearchParams();
+  const router = useRouter();
+
+  const q = searchParams.get('q') || '';
+  const series = searchParams.get('series') || '';
+
+  useEffect(() => {
+    const run = async () => {
+      setLoading(true);
+      setError(null);
+      try {
+        const url = series
+          ? `/api/news/related?series=${encodeURIComponent(series)}`
+          : `/api/news${q ? `?q=${encodeURIComponent(q)}` : ''}`;
+        const res = await fetch(url);
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        setItems(data.items || []);
+      } catch (e: any) { setError(e.message); }
+      finally { setLoading(false); }
+    };
+    run();
+  }, [q, series]);
+
+  return (
+    <div className="space-y-6">
+      <div className="flex items-center justify-between gap-3">
+        <h1 className="heading">Economic News</h1>
+        <SearchBar
+          initialValue={q}
+          placeholder="Search news (e.g., CPI, unemployment)"
+          onSubmit={(value) => router.push(`/news${value ? `?q=${encodeURIComponent(value)}` : ''}`)}
+        />
+      </div>
+      {series && <div className="text-sm text-gray-500">Filtered by indicator: <span className="font-medium">{series}</span></div>}
+      <NewsList items={items} loading={loading} error={error} />
+    </div>
+  );
+}
+""")
+
+# API routes
+write("app/api/indicators/route.ts", """
+import { NextRequest, NextResponse } from 'next/server';
+
+export async function GET(req: NextRequest) {
+  const { searchParams } = new URL(req.url);
+  const series = searchParams.get('series');
+  if (!series) return NextResponse.json({ error: 'series required' }, { status: 400 });
+
+  const apiKey = process.env.FRED_API_KEY;
+  if (!apiKey) return NextResponse.json({ error: 'Missing FRED_API_KEY' }, { status: 500 });
+
+  const start = new Date();
+  start.setFullYear(start.getFullYear() - 3);
+  const startStr = start.toISOString().slice(0,10);
+
+  const url = `https://api.stlouisfed.org/fred/series/observations?series_id=${encodeURIComponent(series)}&api_key=${apiKey}&file_type=json&observation_start=${startStr}`;
+
+  try {
+    const res = await fetch(url, { next: { revalidate: 60 } });
+    if (!res.ok) throw new Error(`FRED HTTP ${res.status}`);
+    const json = await res.json();
+    const seriesData = (json.observations || [])
+      .filter((o: any) => o.value !== '.' && o.value !== null)
+      .map((o: any) => ({ date: o.date, value: Number(o.value) }));
+    return NextResponse.json({ series: seriesData });
+  } catch (e: any) {
+    return NextResponse.json({ error: e.message }, { status: 500 });
+  }
+}
+""")
+
+write("app/api/calendar/route.ts", """
+import { NextRequest, NextResponse } from 'next/server';
+
+export async function GET(req: NextRequest) {
+  const { searchParams } = new URL(req.url);
+  const from = searchParams.get('from');
+  const to = searchParams.get('to');
+  const key = process.env.FMP_API_KEY;
+  if (!key) return NextResponse.json({ error: 'Missing FMP_API_KEY' }, { status: 500 });
+  const url = `https://financialmodelingprep.com/api/v3/economic_calendar?from=${from}&to=${to}&apikey=${key}`;
+  try {
+    const res = await fetch(url, { next: { revalidate: 60 } });
+    if (!res.ok) throw new Error(`FMP HTTP ${res.status}`);
+    const data = await res.json();
+    const events = (data || []).map((e: any) => ({
+      dateTime: e.date, country: e.country, event: e.event, impact: e.impact,
+      previous: e.previous, estimate: e.change, actual: e.actual
+    }));
+    return NextResponse.json({ events });
+  } catch (e: any) {
+    return NextResponse.json({ error: e.message }, { status: 500 });
+  }
+}
+""")
+
+write("app/api/news/route.ts", """
+import { NextRequest, NextResponse } from 'next/server';
+import { XMLParser } from 'fast-xml-parser';
+
+const DEFAULT_FEEDS = [
+  { url: 'https://www.cnbc.com/id/100003114/device/rss/rss.html', source: 'CNBC Economy' },
+  { url: 'https://feeds.reuters.com/reuters/businessNews', source: 'Reuters Business' }
+];
+
+async function fetchRss(url: string) {
+  const res = await fetch(url, { next: { revalidate: 60 }, headers: { 'User-Agent': 'EconoPulseBot/1.0' } });
+  if (!res.ok) throw new Error(`RSS HTTP ${res.status}`);
+  const text = await res.text();
+  const parser = new XMLParser({ ignoreAttributes: false, attributeNamePrefix: '' });
+  const xml = parser.parse(text);
+  const channel = xml.rss?.channel || xml.feed;
+  const items = channel?.item || channel?.entry || [];
+  return items.map((it: any) => ({
+    title: it.title?.['#text'] || it.title,
+    link: it.link?.href || it.link || it.guid || '#',
+    pubDate: it.pubDate || it.published || it.updated || new Date().toISOString(),
+    summary: it.description || it.summary || '',
+    source: channel?.title || 'Feed'
+  }));
+}
+
+function googleNewsUrl(q: string, hl = 'en-US', gl = 'US') {
+  const base = 'https://news.google.com/rss/search';
+  const params = new URLSearchParams({ q, hl, gl, ceid: `${gl}:${hl.split('-')[1] || 'en'}` });
+  return `${base}?${params.toString()}`;
+}
+
+export async function GET(req: NextRequest) {
+  const { searchParams } = new URL(req.url);
+  const q = searchParams.get('q')?.trim();
+  const hl = searchParams.get('hl') || 'en-US';
+  const gl = searchParams.get('gl') || 'US';
+
+  try {
+    if (q) {
+      try {
+        const items = await fetchRss(googleNewsUrl(q, hl, gl));
+        return NextResponse.json({ items });
+      } catch {
+        const lists = await Promise.all(
+          DEFAULT_FEEDS.map(async f => {
+            try { return (await fetchRss(f.url)).map(it => ({ ...it, source: f.source })); }
+            catch { return []; }
+          })
+        );
+        const merged = lists.flat().filter(it => (it.title + ' ' + (it.summary||'')).toLowerCase().includes(q.toLowerCase())).slice(0, 30);
+        return NextResponse.json({ items: merged, fallback: true });
+      }
+    }
+
+    const lists = await Promise.all(
+      DEFAULT_FEEDS.map(async f => {
+        try { return (await fetchRss(f.url)).map(it => ({ ...it, source: f.source })); }
+        catch { return []; }
+      })
+    );
+    const merged = lists.flat().sort((a,b) => +new Date(b.pubDate) - +new Date(a.pubDate)).slice(0, 40);
+    return NextResponse.json({ items: merged });
+  } catch (e: any) {
+    return NextResponse.json({ error: e.message, items: [] }, { status: 500 });
+  }
+}
+""")
+
+write("app/api/news/related/route.ts", """
+import { NextRequest, NextResponse } from 'next/server';
+import { XMLParser } from 'fast-xml-parser';
+import { INDICATORS } from '../../../../lib/indicators';
+
+function googleNewsUrl(q: string, hl = 'en-US', gl = 'US') {
+  const base = 'https://news.google.com/rss/search';
+  const params = new URLSearchParams({ q, hl, gl, ceid: `${gl}:${hl.split('-')[1] || 'en'}` });
+  return `${base}?${params.toString()}`;
+}
+
+async function fetchRss(url: string) {
+  const res = await fetch(url, { next: { revalidate: 60 }, headers: { 'User-Agent': 'EconoPulseBot/1.0' } });
+  if (!res.ok) throw new Error(`RSS HTTP ${res.status}`);
+  const text = await res.text();
+  const parser = new XMLParser({ ignoreAttributes: false, attributeNamePrefix: '' });
+  const xml = parser.parse(text);
+  const channel = xml.rss?.channel || xml.feed;
+  const items = channel?.item || channel?.entry || [];
+  return items.map((it: any) => ({
+    title: it.title?.['#text'] || it.title,
+    link: it.link?.href || it.link || it.guid || '#',
+    pubDate: it.pubDate || it.published || it.updated || new Date().toISOString(),
+    summary: it.description || it.summary || '',
+    source: channel?.title || 'Google News'
+  }));
+}
+
+export async function GET(req: NextRequest) {
+  const { searchParams } = new URL(req.url);
+  const series = searchParams.get('series') || '';
+  const hl = searchParams.get('hl') || 'en-US';
+  const gl = searchParams.get('gl') || 'US';
+  const meta: any = (INDICATORS as any)[series];
+  if (!meta) return NextResponse.json({ items: [] });
+
+  const sites = 'site:reuters.com OR site:cnbc.com OR site:bloomberg.com OR site:wsj.com OR site:ft.com';
+  const baseQ = meta.q || meta.name || series;
+  const q = `${baseQ} (${sites})`;
+
+  try {
+    const items = await fetchRss(googleNewsUrl(q, hl, gl));
+    const merged = items.sort((a,b) => +new Date(b.pubDate) - +new Date(a.pubDate)).slice(0, 30);
+    return NextResponse.json({ items: merged, query: q });
+  } catch (e: any) {
+    try {
+      const items = await fetchRss(googleNewsUrl(baseQ, hl, gl));
+      return NextResponse.json({ items, query: baseQ, fallback: true });
+    } catch (e2: any) {
+      return NextResponse.json({ error: e2.message, items: [] }, { status: 500 });
+    }
+  }
+}
+""")
+
+# README
+write("README.md", """
+# EconoPulse — Economic Data Tracker (Next.js 14)
+Live indicators (FRED), economic calendar (FMP), and indicator-aware news (Google News RSS + CNBC/Reuters).
+
+## Quickstart
+```bash
+npm i
+cp .env.local.example .env.local  # add keys below
+npm run dev
